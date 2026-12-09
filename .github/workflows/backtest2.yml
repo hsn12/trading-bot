@@ -1,0 +1,171 @@
+name: Backtest 2
+
+on:
+  workflow_dispatch:
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install requests yfinance pandas numpy
+      - name: Backtest 2
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          python - <<'EOF'
+          import os
+          import pandas as pd
+          import requests
+          import yfinance as yf
+
+          TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
+          CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
+
+          SYMBOLS = {
+              "AAPL": "AAPL", "MSFT": "MSFT", "NVDA": "NVDA", "TSLA": "TSLA",
+              "AMZN": "AMZN", "GC=F": "GOLD", "SPY": "SPY", "INTC": "INTC",
+              "IBM": "IBM", "PFE": "PFE", "KO": "KO", "XOM": "XOM",
+              "T": "T", "VZ": "VZ", "BA": "BA", "DIS": "DIS", "CSCO": "CSCO",
+          }
+          COST = 0.001
+          MAX_HOLD = 20
+
+          def rsi(close, n=14):
+              delta = close.diff()
+              gain = delta.clip(lower=0).ewm(alpha=1 / n, adjust=False).mean()
+              loss = (-delta.clip(upper=0)).ewm(alpha=1 / n, adjust=False).mean()
+              return 100 - 100 / (1 + gain / loss)
+
+          def macd_hist(close):
+              ema12 = close.ewm(span=12, adjust=False).mean()
+              ema26 = close.ewm(span=26, adjust=False).mean()
+              macd = ema12 - ema26
+              return macd - macd.ewm(span=9, adjust=False).mean()
+
+          def atr(df, n=14):
+              prev = df["Close"].shift(1)
+              tr = pd.concat(
+                  [
+                      df["High"] - df["Low"],
+                      (df["High"] - prev).abs(),
+                      (df["Low"] - prev).abs(),
+                  ],
+                  axis=1,
+              ).max(axis=1)
+              return tr.ewm(alpha=1 / n, adjust=False).mean()
+
+          def run_trade(i, O, H, L, C, A, n):
+              c = C[i]
+              av = A[i]
+              stop = c - 1.5 * av
+              target = c + 3 * av
+              entry = O[i + 1]
+              last = min(i + MAX_HOLD, n - 1)
+              exit_price = None
+              j = i + 1
+              while j <= last:
+                  if j > i + 1 and O[j] <= stop:
+                      exit_price = O[j]
+                  elif L[j] <= stop:
+                      exit_price = stop
+                  elif H[j] >= target:
+                      exit_price = target
+                  if exit_price is not None:
+                      break
+                  j += 1
+              if exit_price is None:
+                  j = last
+                  exit_price = C[j]
+              return exit_price / entry - 1 - COST, j
+
+          def avg(xs):
+              return sum(xs) / len(xs) if xs else 0.0
+
+          def summary(xs):
+              if not xs:
+                  return "لا صفقات"
+              wins = sum(1 for x in xs if x > 0)
+              return f"{len(xs)} صفقة | ربح {wins / len(xs) * 100:.0f}% | متوسط {avg(xs) * 100:+.2f}%"
+
+          S_all, B_all = [], []
+          S_h1, S_h2, B_h1, B_h2 = [], [], [], []
+          lines = ["🧪 اختبار ثانٍ: الإشارة مقابل الدخول في أي يوم", "(شراء فقط، 10 سنوات)", ""]
+          better = 0
+          counted = 0
+          for sym, label in SYMBOLS.items():
+              try:
+                  df = yf.Ticker(sym).history(period="10y").dropna()
+                  close = df["Close"]
+                  sma50 = close.rolling(50).mean()
+                  r = rsi(close)
+                  h = macd_hist(close)
+                  up = ((close > sma50) & (h > 0) & (r < 70)).values
+                  A = atr(df).values
+                  O = df["Open"].values
+                  H = df["High"].values
+                  L = df["Low"].values
+                  C = close.values
+                  n = len(df)
+                  mid = n // 2
+
+                  sig = []
+                  i = 60
+                  while i < n - 1:
+                      if up[i]:
+                          ret, j = run_trade(i, O, H, L, C, A, n)
+                          sig.append((i, ret))
+                          i = j + 1
+                      else:
+                          i += 1
+
+                  base = []
+                  for i in range(60, n - 1):
+                      ret, _ = run_trade(i, O, H, L, C, A, n)
+                      base.append((i, ret))
+
+                  s = [x for _, x in sig]
+                  b = [x for _, x in base]
+                  S_all += s
+                  B_all += b
+                  S_h1 += [x for k, x in sig if k < mid]
+                  S_h2 += [x for k, x in sig if k >= mid]
+                  B_h1 += [x for k, x in base if k < mid]
+                  B_h2 += [x for k, x in base if k >= mid]
+                  diff = (avg(s) - avg(b)) * 100
+                  counted += 1
+                  if avg(s) > avg(b):
+                      better += 1
+                  lines.append(
+                      f"{label}: إشارة {avg(s) * 100:+.2f}% | أي يوم {avg(b) * 100:+.2f}% | الفرق {diff:+.2f}%"
+                  )
+              except Exception as e:
+                  lines.append(f"{label}: تعذّر الاختبار ({type(e).__name__})")
+
+          lines.append("")
+          lines.append("الإجمالي بالإشارة: " + summary(S_all))
+          lines.append("الإجمالي في أي يوم: " + summary(B_all))
+          lines.append(f"الفرق: {(avg(S_all) - avg(B_all)) * 100:+.2f}% للصفقة")
+          lines.append(f"الأصول التي تفوقت فيها الإشارة: {better} من {counted}")
+          lines.append("")
+          lines.append(
+              f"النصف الأول: إشارة {avg(S_h1) * 100:+.2f}% مقابل أي يوم {avg(B_h1) * 100:+.2f}%"
+          )
+          lines.append(
+              f"النصف الثاني: إشارة {avg(S_h2) * 100:+.2f}% مقابل أي يوم {avg(B_h2) * 100:+.2f}%"
+          )
+          lines.append("")
+          lines.append(
+              "القراءة: إن كان الفرق قريباً من صفر أو سالباً فالإشارة لا تضيف شيئاً. "
+              "الأصول هي أسماء قائمة اليوم، وقد تكون النتائج أحسن من الواقع."
+          )
+
+          resp = requests.post(
+              f"https://api.telegram.org/bot{TOKEN}/sendMessage",
+              data={"chat_id": CHAT_ID, "text": "\n".join(lines)},
+          )
+          print(resp.status_code, resp.text[:200])
+          EOF
