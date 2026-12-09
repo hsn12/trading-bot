@@ -1,0 +1,167 @@
+name: Backtest
+
+on:
+  workflow_dispatch:
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install requests yfinance pandas numpy
+      - name: Backtest
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          python - <<'EOF'
+          import os
+          import numpy as np
+          import pandas as pd
+          import requests
+          import yfinance as yf
+
+          TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
+          CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
+
+          SYMBOLS = {
+              "AAPL": "Apple",
+              "MSFT": "Microsoft",
+              "NVDA": "Nvidia",
+              "TSLA": "Tesla",
+              "AMZN": "Amazon",
+              "GC=F": "الذهب",
+          }
+          COST = 0.001
+          MAX_HOLD = 20
+
+          def rsi(close, n=14):
+              delta = close.diff()
+              gain = delta.clip(lower=0).ewm(alpha=1 / n, adjust=False).mean()
+              loss = (-delta.clip(upper=0)).ewm(alpha=1 / n, adjust=False).mean()
+              return 100 - 100 / (1 + gain / loss)
+
+          def macd_hist(close):
+              ema12 = close.ewm(span=12, adjust=False).mean()
+              ema26 = close.ewm(span=26, adjust=False).mean()
+              macd = ema12 - ema26
+              return macd - macd.ewm(span=9, adjust=False).mean()
+
+          def atr(df, n=14):
+              prev = df["Close"].shift(1)
+              tr = pd.concat(
+                  [
+                      df["High"] - df["Low"],
+                      (df["High"] - prev).abs(),
+                      (df["Low"] - prev).abs(),
+                  ],
+                  axis=1,
+              ).max(axis=1)
+              return tr.ewm(alpha=1 / n, adjust=False).mean()
+
+          def backtest(df):
+              close = df["Close"]
+              sma50 = close.rolling(50).mean()
+              r = rsi(close)
+              h = macd_hist(close)
+              up = ((close > sma50) & (h > 0) & (r < 70)).values
+              down = ((close < sma50) & (h < 0) & (r > 30)).values
+              A = atr(df).values
+              O = df["Open"].values
+              H = df["High"].values
+              L = df["Low"].values
+              C = close.values
+              n = len(df)
+              trades = []
+              i = 60
+              while i < n - 1:
+                  if up[i]:
+                      side = "long"
+                  elif down[i]:
+                      side = "short"
+                  else:
+                      i += 1
+                      continue
+                  c = C[i]
+                  av = A[i]
+                  if side == "long":
+                      stop = c - 1.5 * av
+                      target = c + 3 * av
+                  else:
+                      stop = c + 1.5 * av
+                      target = c - 3 * av
+                  entry = O[i + 1]
+                  last = min(i + MAX_HOLD, n - 1)
+                  exit_price = None
+                  j = i + 1
+                  while j <= last:
+                      gap = j > i + 1
+                      if side == "long":
+                          if gap and O[j] <= stop:
+                              exit_price = O[j]
+                          elif L[j] <= stop:
+                              exit_price = stop
+                          elif H[j] >= target:
+                              exit_price = target
+                      else:
+                          if gap and O[j] >= stop:
+                              exit_price = O[j]
+                          elif H[j] >= stop:
+                              exit_price = stop
+                          elif L[j] <= target:
+                              exit_price = target
+                      if exit_price is not None:
+                          break
+                      j += 1
+                  if exit_price is None:
+                      j = last
+                      exit_price = C[j]
+                  if side == "long":
+                      ret = exit_price / entry - 1
+                  else:
+                      ret = 1 - exit_price / entry
+                  trades.append((side, ret - COST))
+                  i = j + 1
+              return trades
+
+          def stats(trs):
+              if not trs:
+                  return "لا صفقات"
+              rets = [x for _, x in trs]
+              wins = sum(1 for x in rets if x > 0)
+              return (
+                  f"{len(rets)} صفقة | ربح {wins / len(rets) * 100:.0f}% | "
+                  f"متوسط {sum(rets) / len(rets) * 100:+.2f}% | "
+                  f"المجموع {sum(rets) * 100:+.0f}%"
+              )
+
+          all_long = []
+          all_short = []
+          lines = ["🧪 اختبار القواعد على آخر 10 سنوات", ""]
+          for sym, nm in SYMBOLS.items():
+              try:
+                  df = yf.Ticker(sym).history(period="10y").dropna()
+                  trs = backtest(df)
+                  all_long += [t for t in trs if t[0] == "long"]
+                  all_short += [t for t in trs if t[0] == "short"]
+                  bh = df["Close"].iloc[-1] / df["Close"].iloc[60] - 1
+                  lines.append(f"{nm}: {stats(trs)}")
+                  lines.append(f"   الاحتفاظ بالسهم طوال المدة: {bh * 100:+.0f}%")
+              except Exception as e:
+                  lines.append(f"{nm}: تعذّر الاختبار ({type(e).__name__})")
+              lines.append("")
+          lines.append("— كل صفقات الشراء: " + stats(all_long))
+          lines.append("— كل صفقات البيع: " + stats(all_short))
+          lines.append("")
+          lines.append("ملاحظات: الدخول بافتتاح اليوم التالي، التكلفة 0.1% للصفقة، "
+                       "حد أقصى 20 يوماً. المجموع هو جمع نسب الصفقات وليس عائد حساب حقيقي. "
+                       "الأداء السابق لا يضمن المستقبل.")
+
+          resp = requests.post(
+              f"https://api.telegram.org/bot{TOKEN}/sendMessage",
+              data={"chat_id": CHAT_ID, "text": "\n".join(lines)},
+          )
+          print(resp.status_code, resp.text[:200])
+          EOF
